@@ -13,12 +13,15 @@ Routes:
 - `compressor`: pool, norm, RoPE, main-cache insert and the indexer key store
   of a kv-source layer in one launch.
 - `rope_insert`: q RoPE + fp8 cast and the KV RoPE + fp8 SWA insert, for a
-  plain per-tensor fp8 KV cache.
+  plain per-tensor fp8 KV cache. Where the dsv41_gfx950 wq_b GEMM takes the
+  rows, `wq_b_rope_insert` does the query half in that GEMM's epilogue and
+  launches the KV half alone (`VLLM_DSV41_WQB_ROPE=0`: off).
 
 Every entry point returns None (or False) without any work done where it does
 not serve, and the caller runs the stock code.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -28,6 +31,10 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.models.deepseek_v41.amd import akr_config, akr_kernels
 
 logger = init_logger(__name__)
+
+_WQB_ROPE = os.environ.get("VLLM_DSV41_WQB_ROPE", "1") != "0"
+# Debug: the first N eager calls also run wq_b + rope_insert and compare bytes.
+_WQB_ROPE_CHECK = [int(os.environ.get("VLLM_DSV41_WQB_ROPE_CHECK", "0")), 0]
 
 _ROUTES = (
     "rope_insert",
@@ -287,6 +294,77 @@ def rope_insert(layer, q, kv, positions, attn_metadata) -> torch.Tensor | None:
         layer._flashinfer_fp8_kv_scale,
         layer._flashinfer_fp8_q_scale_inv,
     )
+
+
+def wq_b_rope_insert(layer, qr, kv, positions, attn_metadata) -> torch.Tensor | None:
+    """`rope_insert` of `wq_b`'s output with the query half fused into the
+    dsv41_gfx950 wq_b GEMM: the same fp8 q and KV rows, bit for bit; None where
+    the GEMM, the route or the inputs do not fit (the caller runs wq_b and
+    `rope_insert`)."""
+    if not _WQB_ROPE or not isinstance(qr, QuantizedActivation) or len(qr.orig_shape) != 2:
+        return None
+    gemm = getattr(layer.wq_b, "dsv41_gemm", None)
+    m = qr.data.shape[0]
+    if (
+        gemm is None
+        or not gemm.handles_rope(m)
+        or qr.orig_dtype != torch.bfloat16
+        or (layer.akr.wq_b is not None and akr_config.serves("wq_b", m))
+        or not layer.akr.rope
+        or not akr_config.serves("rope_insert", m)
+        or (layer.n_local_heads, layer.head_dim) != (64, 512)
+    ):
+        return None
+    swa_md = attn_metadata.get(layer.swa_cache_layer.prefix)
+    cache = layer.swa_cache_layer.kv_cache
+    cos_sin = layer.rotary_emb.cos_sin_cache
+    if (
+        swa_md is None
+        or cache.dtype != torch.float8_e4m3fn
+        or cache.dim() != 3
+        or cache.shape[2] != 512
+        or not kv.is_contiguous()
+        or tuple(kv.shape) != (m, 512)
+        or swa_md.slot_mapping.dtype != torch.int64
+        or swa_md.slot_mapping.numel() < m
+        or positions.dtype != torch.int64
+        or not positions.is_contiguous()
+        or positions.shape[0] < m
+        or cos_sin.dtype != torch.float32
+        or not cos_sin.is_contiguous()
+        or cos_sin.shape[1] != 64
+    ):
+        return None
+    q_fp8 = gemm.run_rope(qr.data, qr.scale, positions, cos_sin, layer._flashinfer_fp8_q_scale_inv)
+    akr_kernels.kv_rope_fp8_insert(
+        kv, cache, swa_md.slot_mapping, positions, cos_sin, layer._flashinfer_fp8_kv_scale
+    )
+    if _WQB_ROPE_CHECK[0] > 0 and not torch.cuda.is_current_stream_capturing():
+        _WQB_ROPE_CHECK[0] -= 1
+        _check_wq_b_rope(layer, gemm, qr, kv, positions, cos_sin, cache, swa_md.slot_mapping, q_fp8)
+    return q_fp8
+
+
+def _check_wq_b_rope(layer, gemm, qr, kv, positions, cos_sin, cache, slot_mapping, q_fp8) -> None:
+    """Debug: the stock chain on the same inputs (it rewrites the same cache rows)."""
+    m = qr.data.shape[0]
+    slot = slot_mapping[:m]
+    s = slot[slot >= 0]
+    bs = cache.shape[1]
+    got = cache.view(torch.uint8)[s // bs, s % bs].clone()
+    q = gemm.run(qr.data, qr.scale).view(-1, 64, 512)
+    q_ref = akr_kernels.rope_fp8_kv_insert(
+        q, kv, cache, slot_mapping, positions, cos_sin,
+        layer._flashinfer_fp8_kv_scale, layer._flashinfer_fp8_q_scale_inv,
+    )
+    bad_q = (q_ref.view(torch.uint8) != q_fp8.view(torch.uint8)).sum().item()
+    bad_kv = (cache.view(torch.uint8)[s // bs, s % bs] != got).sum().item()
+    _WQB_ROPE_CHECK[1] += 1
+    if bad_q or bad_kv or _WQB_ROPE_CHECK[1] % 200 == 1:
+        logger.warning(
+            "wq_b_rope_insert check #%d (%s, M=%d, %d KV rows): q bytes differing %d, KV bytes differing %d",
+            _WQB_ROPE_CHECK[1], getattr(layer, "prefix", "?"), m, s.numel(), bad_q, bad_kv,
+        )
 
 
 # ---------------------------------------------------------------- load

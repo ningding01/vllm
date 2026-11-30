@@ -19,6 +19,7 @@ spin-waiting stage-1 kernel the overlapped gate_up GEMM stalled both for
 1.3-13.7 ms per occurrence on DEP8 decode.
 """
 
+import os
 import torch
 
 from vllm.logger import init_logger
@@ -71,13 +72,29 @@ class Router:
     def __init__(self, route: str, gate: torch.Tensor | None, moe) -> None:
         self.route_name = route
         self.gate = gate
+        # The expert placement's logical -> physical map, folded into the top-6
+        # epilogue (the experts then skip their own remap launch). Not with
+        # expert-load counting, which counts logical ids in the experts.
+        self.perm = None
         if gate is not None:
             self.bias = moe.gate.e_score_correction_bias.data
             self.scale = float(moe.routed_scaling_factor)
             self.top_k = moe.n_activated_experts
+            experts = getattr(moe, "experts", None)
+            if (
+                route == "router"
+                and getattr(experts, "_perm", None) is not None
+                and not getattr(experts, "_count_experts", False)
+                and os.environ.get("VLLM_AKR_FUSE_REMAP", "1") != "0"
+            ):
+                self.perm = experts._perm
 
-    def route(self, moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """fp32 top-k weights and int32 expert ids, or None for the stock router."""
+    def route(
+        self, moe, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+        """fp32 top-k weights, int32 expert ids and whether those are already
+        physical slots (the placement remap folded in), or None for the stock
+        router."""
         if (
             self.gate is None
             or x.dtype != torch.bfloat16
@@ -91,14 +108,20 @@ class Router:
         )
 
         pad = get_moe_padding_mask(x.shape[0])
-        return akr_kernels.router_topk(
+        remap = None
+        if self.perm is not None:
+            l2p, count = self.perm.tables(x.device)
+            remap = (l2p, count, self.perm.salt, self.perm.max_rep)
+        weights, ids = akr_kernels.router_topk(
             x,
             self.gate,
             self.bias,
             self.scale,
             self.top_k,
             None if pad is None else pad.contiguous(),
+            remap,
         )
+        return weights, ids, remap is not None
 
 
 class SharedExpert:

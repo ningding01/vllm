@@ -896,6 +896,7 @@ class DeepseekV4MoE(nn.Module):
             events is None
             or hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
             or self.akr is not None
+            or self.experts.uses_single_kernel(hidden_states.shape[0])
         ):
             return self._forward_mega_moe_routed(
                 hidden_states, input_ids, x_quant
@@ -919,6 +920,10 @@ class DeepseekV4MoE(nn.Module):
         x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         topk = self.akr.route(self, hidden_states) if self.akr is not None else None
+        ids_physical = False
+        if topk is not None:
+            topk_weights, topk_ids, ids_physical = topk
+            topk = topk_weights, topk_ids
         if topk is None:
             router_logits, _ = self.gate(hidden_states)
             topk = fused_topk_bias(
@@ -935,6 +940,10 @@ class DeepseekV4MoE(nn.Module):
                 image_sentinel_lo=self.image_sentinel_lo,
             )
         topk_weights, topk_ids = topk
+        if ids_physical:
+            return self.experts(
+                hidden_states, topk_weights, topk_ids, x_quant, topk_ids_physical=True
+            )
         return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
 
 

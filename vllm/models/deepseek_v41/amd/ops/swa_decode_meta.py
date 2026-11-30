@@ -24,21 +24,34 @@ is 3 more builds of 8 launches after every target step.
 
 On gfx942 and gfx950 with --monokernel
 (`ops.monokernel_cdna3_or_4()`), decode batches of up to MAX_ROWS rows,
-causal or the draft block, use it. Other batches take the rest of
+causal or the draft block, use it. Larger decode batches (up to MULTI_MAX_ROWS,
+on gfx950 also without --monokernel; VLLM_DSV41_SWA_META_MULTI=0 turns that
+off) use _decode_swa_meta_multi_kernel: the same per-row work in programs of
+MAX_ROWS rows, each program finding its rows' ragged offset from the kept
+entry counts of the rows before it. Other batches take the rest of
 DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build.
 tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the vLLM ops
 that it replaces.
 """
 
+import os
+
 import torch
 
+from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 # One program holds all rows of the batch in registers, as a ROWS x WIDTH
 # tile of int32. 32 rows of a 128 wide window are 16 values per thread.
 MAX_ROWS = 32
 TAIL_BLOCK = 1024
+# The multi-program build: rows per program is MAX_ROWS.
+MULTI_MAX_ROWS = 1024
+_MULTI = os.environ.get("VLLM_DSV41_SWA_META_MULTI", "1") != "0"
+_LOGGED = {False: False, True: False}
 
 
 @triton.jit(do_not_specialize=["num_tokens", "lens_size"])
@@ -131,6 +144,182 @@ def _decode_swa_meta_kernel(
         tl.store(lens_ptr + offs, 0, mask=offs < lens_size)
 
 
+@triton.jit
+def _window(
+    rows,
+    num_tokens,
+    slot_mapping_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    token_to_req_ptr,
+    replay_start_ptr,
+    window_size,
+    NONCAUSAL: tl.constexpr,
+):
+    """(in_batch, valid, req, start, swa_len) of rows, as _decode_swa_meta_kernel."""
+    in_batch = rows < num_tokens
+    slot = tl.load(slot_mapping_ptr + rows, mask=in_batch, other=-1)
+    req = tl.load(token_to_req_ptr + rows, mask=in_batch, other=0)
+    valid = in_batch & (slot >= 0)
+    q_start = tl.load(query_start_loc_ptr + req, mask=valid, other=0)
+    q_end = tl.load(query_start_loc_ptr + req + 1, mask=valid, other=0)
+    seq_len = tl.load(seq_lens_ptr + req, mask=valid, other=0)
+    prefix_len = seq_len - (q_end - q_start)
+    if NONCAUSAL:
+        start = tl.maximum(prefix_len - window_size, 0)
+        swa_len = tl.where(valid, seq_len - start, 0)
+    else:
+        pos = prefix_len + rows - q_start
+        start = tl.maximum(pos - (window_size - 1), 0)
+        start = tl.maximum(start, tl.load(replay_start_ptr + req, mask=valid, other=0))
+        swa_len = tl.where(valid, pos + 1 - start, 0)
+    return in_batch, valid, req, start, swa_len
+
+
+@triton.jit(do_not_specialize=["num_tokens", "lens_size"])
+def _decode_swa_meta_multi_kernel(
+    slot_mapping_ptr,
+    is_valid_ptr,
+    indices_ptr,
+    indices_stride,
+    lens_ptr,
+    lens_size,
+    ragged_ptr,
+    indptr_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    token_to_req_ptr,
+    block_table_ptr,
+    block_table_stride,
+    replay_start_ptr,
+    num_tokens,
+    window_size,
+    block_size,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
+    ALL_ROWS: tl.constexpr,
+    NB: tl.constexpr,
+    TAIL: tl.constexpr,
+    NONCAUSAL: tl.constexpr,
+):
+    """_decode_swa_meta_kernel's outputs for rows [ROWS pid, ROWS (pid + 1)).
+    A row keeps the window positions whose block table entry is not negative
+    (slot = block * block_size + offset < 0 exactly when block < 0), so the
+    kept count of every row is a sum over the at most NB blocks its window
+    touches; the program's ragged offset is that count summed over the rows
+    before its first."""
+    pid = tl.program_id(0)
+    row0 = pid * ROWS
+
+    # Kept entries of all rows, by block.
+    every = tl.arange(0, ALL_ROWS)
+    _, _, req_a, start_a, len_a = _window(
+        every, num_tokens, slot_mapping_ptr, query_start_loc_ptr, seq_lens_ptr,
+        token_to_req_ptr, replay_start_ptr, window_size, NONCAUSAL,
+    )
+    end_a = start_a + tl.minimum(len_a, WIDTH)
+    b0 = start_a // block_size
+    nb = tl.arange(0, NB)
+    blk = b0[:, None] + nb[None, :]
+    lo = tl.maximum(start_a[:, None], blk * block_size)
+    hi = tl.minimum(end_a[:, None], (blk + 1) * block_size)
+    span = tl.maximum(hi - lo, 0)
+    entry = tl.load(
+        block_table_ptr + req_a[:, None] * block_table_stride + blk,
+        mask=span > 0,
+        other=0,
+    )
+    counts_a = tl.sum(tl.where(entry >= 0, span, 0), axis=1)
+    base = tl.sum(tl.where(every < row0, counts_a, 0), axis=0)
+
+    rows = row0 + tl.arange(0, ROWS)
+    cols = tl.arange(0, BLOCK)
+    in_batch, valid, req, start, swa_len = _window(
+        rows, num_tokens, slot_mapping_ptr, query_start_loc_ptr, seq_lens_ptr,
+        token_to_req_ptr, replay_start_ptr, window_size, NONCAUSAL,
+    )
+    tl.store(is_valid_ptr + rows, valid, mask=in_batch)
+    tl.store(lens_ptr + rows, swa_len, mask=in_batch)
+
+    p = start[:, None] + cols[None, :]
+    inside = (cols[None, :] < swa_len[:, None]) & (cols[None, :] < WIDTH)
+    block = tl.load(
+        block_table_ptr + req[:, None] * block_table_stride + p // block_size,
+        mask=inside,
+        other=0,
+    )
+    slots = tl.where(inside, block * block_size + p % block_size, -1)
+    tl.store(
+        indices_ptr + rows[:, None] * indices_stride + cols[None, :],
+        slots,
+        mask=in_batch[:, None] & (cols[None, :] < WIDTH),
+    )
+
+    keep = inside & (slots >= 0)
+    counts = tl.sum(keep.to(tl.int32), axis=1)
+    ends = base + tl.cumsum(counts, axis=0)
+    if pid == 0:
+        tl.store(indptr_ptr, 0)
+    tl.store(indptr_ptr + 1 + rows, ends, mask=in_batch)
+    rank = tl.cumsum(keep.to(tl.int32), axis=1) - 1
+    tl.store(ragged_ptr + (ends - counts)[:, None] + rank, slots, mask=keep)
+
+    # Lengths of the rows after the batch: 0, split over the programs.
+    stride = tl.num_programs(0) * TAIL
+    for i in range(num_tokens + pid * TAIL, lens_size, stride):
+        offs = i + tl.arange(0, TAIL)
+        tl.store(lens_ptr + offs, 0, mask=offs < lens_size)
+
+
+def launch_multi(
+    slot_mapping,
+    is_valid,
+    indices,
+    lens,
+    ragged,
+    indptr,
+    query_start_loc,
+    seq_lens,
+    token_to_req,
+    block_table,
+    replay_start,
+    num_tokens,
+    window_size,
+    block_size,
+    noncausal=False,
+):
+    """`launch` for up to MULTI_MAX_ROWS rows, MAX_ROWS rows per program."""
+    width = indices.shape[-1]
+    _decode_swa_meta_multi_kernel[(triton.cdiv(num_tokens, MAX_ROWS),)](
+        slot_mapping,
+        is_valid,
+        indices,
+        indices.stride(0),
+        lens,
+        lens.shape[0],
+        ragged,
+        indptr,
+        query_start_loc,
+        seq_lens,
+        token_to_req,
+        block_table,
+        block_table.stride(0),
+        replay_start,
+        num_tokens,
+        window_size,
+        block_size,
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        ROWS=MAX_ROWS,
+        ALL_ROWS=triton.next_power_of_2(num_tokens),
+        NB=triton.next_power_of_2(triton.cdiv(width, block_size) + 1),
+        TAIL=TAIL_BLOCK,
+        NONCAUSAL=noncausal,
+        num_warps=4,
+    )
+
+
 def launch(
     slot_mapping,
     is_valid,
@@ -179,11 +368,18 @@ def launch(
     )
 
 
+def _on_gfx950() -> bool:
+    from vllm.platforms.rocm import get_cdna_version
+
+    return get_cdna_version() == 4
+
+
 def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cls):
     """Return the ROCm SWA metadata of a decode batch, causal or the DSpark
     draft block, built with one launch, or None when the batch needs the rest
     of DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build."""
-    if not monokernel_cdna3_or_4():
+    single = monokernel_cdna3_or_4()
+    if not single and not (_MULTI and _on_gfx950()):
         return None
     from vllm.v1.attention.backends.mla import sparse_swa
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -197,7 +393,8 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
     slot_mapping = cam.slot_mapping
     if (
         num_prefill_tokens > 0
-        or not 0 < num_decode_tokens <= MAX_ROWS
+        or not 0 < num_decode_tokens <= MULTI_MAX_ROWS
+        or (num_decode_tokens > MAX_ROWS and not _MULTI)
         or slot_mapping.shape[0] != num_decode_tokens
     ):
         return None
@@ -225,7 +422,14 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
     is_valid_token = builder.is_valid_token[:num_decode_tokens]
     if replay_start is None:
         replay_start = builder.no_replay_start
-    launch(
+    fn = launch if single and num_decode_tokens <= MAX_ROWS else launch_multi
+    if fn is launch_multi and not _LOGGED[noncausal]:
+        _LOGGED[noncausal] = True
+        logger.info(
+            "DeepSeek-V4.1 SWA decode metadata: one multi-program launch "
+            "(%d rows, %s)", num_decode_tokens, "draft block" if noncausal else "causal"
+        )
+    fn(
         slot_mapping,
         is_valid_token,
         indices,

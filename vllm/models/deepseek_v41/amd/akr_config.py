@@ -12,6 +12,7 @@ authority on shapes: each call also asks the entry, and a declined call runs the
 stock kernel.
 """
 
+import os
 from collections.abc import Callable
 from typing import get_args
 
@@ -79,6 +80,21 @@ GATES: dict[str, Callable[[int], bool]] = {
 
 # The mHC seam variant that also emits the mean of the new streams (the DSpark
 # auxiliary hidden state) replaces two launches and wins at any row count.
+
+
+def _override_gates() -> None:
+    """`VLLM_AKR_GATES="route=lo-hi[+lo-hi],..."` replaces those routes' row
+    ranges, for A/B runs against the stock path at a given row count."""
+    for item in filter(None, os.environ.get("VLLM_AKR_GATES", "").split(",")):
+        route, spans = item.split("=")
+        if route not in GATES:
+            raise ValueError(f"VLLM_AKR_GATES: unknown route {route!r}")
+        ranges = [tuple(int(v) for v in span.split("-")) for span in spans.split("+")]
+        GATES[route] = lambda m, ranges=ranges: any(lo <= m <= hi for lo, hi in ranges)
+        logger.info("amd_kernels %s rows overridden: %s", route, spans)
+
+
+_override_gates()
 MHC_SEAM_AUX_MAX_ROWS = 4096
 # The indexer handles rows up to 2^20 compressed entries; rows longer than
 # 262144 take its long path, which loses to AITER below 128 decode rows on the

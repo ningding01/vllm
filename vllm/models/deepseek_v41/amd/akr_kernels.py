@@ -161,9 +161,12 @@ def router_warmup(gate: torch.Tensor, top_k: int) -> None:
     _moe().warmup_router_topk(hidden, experts, top_k, gate.device)
 
 
-def router_topk(x, gate, bias, scale, top_k, is_padding):
+def router_topk(x, gate, bias, scale, top_k, is_padding, remap=None):
+    """`remap`: (l2p, count, salt, R) of the layer's expert placement; the ids
+    come back as physical slots (akr_eplb.LayerPerm.remap folded in)."""
+    kwargs = {} if remap is None else {"remap": remap}
     return _moe().router_topk(
-        x, gate, bias, top_k, scale, is_padding=is_padding, weight_shuffled=True
+        x, gate, bias, top_k, scale, is_padding=is_padding, weight_shuffled=True, **kwargs
     )
 
 
@@ -365,6 +368,14 @@ def rope_fp8_kv_insert(
         q, kv, q_fp8, cache, slot_mapping, positions, cos_sin, kv_scale, q_scale_inv
     )
     return q_fp8
+
+
+def kv_rope_fp8_insert(kv, cache, slot_mapping, positions, cos_sin, kv_scale) -> None:
+    """The KV half of `rope_fp8_kv_insert` alone (its query half ran in the
+    wq_b GEMM's epilogue)."""
+    from amd_kernels.attention.rope_fp8_kv_insert_h64_d512_rot64 import kv_rope_fp8_insert
+
+    kv_rope_fp8_insert(kv, cache, slot_mapping, positions, cos_sin, kv_scale)
 
 
 def sparse_mla_decode(

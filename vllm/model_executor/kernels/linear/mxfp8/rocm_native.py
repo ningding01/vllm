@@ -547,6 +547,9 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
                 replace_parameter(layer, "weight", shuffled)
                 shuffled = layer.weight.data
             layer.weight_preshuffled = shuffled
+            from .dsv41_gfx950 import bind
+
+            layer.dsv41_gemm = bind(layer)
 
     def input_quant_key(self) -> QuantKey:
         # Row-major [M, K // 32] E8M0 scales, unlike FlashInfer's swizzled ones
@@ -588,7 +591,13 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
         out_shape = (*in_shape[:-1], layer.weight.shape[0])
         if layer.weight_scale.shape[0] != layer.weight.shape[0]:
             # One scale row per 32 weight rows (see process_weights_after_loading).
-            if qa is not None:
+            gemm = getattr(layer, "dsv41_gemm", None)
+            m = x_q.shape[0] if qa is not None else x2d.shape[0]
+            if gemm is not None and gemm.handles(m) and out_dtype == torch.bfloat16:
+                if qa is None:
+                    x_q, x_scale = mxfp8_e4m3_quantize(x2d)
+                out = gemm.run(x_q, x_scale)
+            elif qa is not None:
                 out = rocm_mxfp8_block32_gemm(
                     x_q,
                     x_scale,
