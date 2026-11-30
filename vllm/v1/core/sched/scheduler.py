@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -45,6 +46,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHold, PrefillQueueState
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -53,6 +55,10 @@ from vllm.v1.core.sched.output import (
     KVConnectorBlockState,
     NewRequestData,
     SchedulerOutput,
+)
+from vllm.v1.core.sched.prefill_delayer import (
+    KV_HIGH_USAGE,
+    PrefillDelayerState,
 )
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -94,6 +100,10 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    # Cross-DP prefill hold; replaces `throttle_prefills` when set. A class
+    # default, so schedulers built without `__init__` (as tests do) have it.
+    prefill_hold: PrefillHold | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -406,6 +416,40 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        # The cross-DP prefill delayer (driven by the DP engine core) needs DP
+        # peers; without them the policy falls back to the cadence.
+        self.prefill_delayer_enabled = (
+            self.scheduler_config.prefill_schedule_policy == "delayer"
+            and self.parallel_config.data_parallel_size > 1
+        )
+        if (
+            self.scheduler_config.prefill_schedule_policy == "delayer"
+            and not self.prefill_delayer_enabled
+        ):
+            logger.info_once(
+                "prefill_schedule_policy='delayer' needs MoE data parallelism; "
+                "using the 'cadence' policy instead."
+            )
+        # Reported to the delayer, then cleared: whether a step scheduled
+        # prefill, and how many requests were added.
+        self.delayer_prefill_ran = False
+        self.delayer_arrived = 0
+        # Whether the last release stopped for lack of KV blocks, or preempted.
+        self.prefill_kv_stopped = False
+        if self.scheduler_config.prefill_hold_ttft_target is not None:
+            spec = self.vllm_config.speculative_config
+            draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+            self.prefill_hold = PrefillHold(
+                self._prefill_queue_state,
+                self.scheduler_config.prefill_hold_ttft_target,
+                self.scheduler_config.prefill_hold_ttft_weight,
+                self.max_num_scheduled_tokens,
+                input_budget=self.scheduler_config.max_num_batched_tokens,
+                decode_tokens_per_req=1 + self.num_spec_tokens,
+                draft_slots_per_req=draft_slots,
+                lag_steps=self.vllm_config.max_concurrent_batches - 1,
+                log_stats=self.parallel_config.data_parallel_rank == 0,
+            )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -744,6 +788,9 @@ class Scheduler(SchedulerInterface):
         drafts_needed = not self.can_skip_drafts
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
+        # Whether a waiting request was admitted with prompt left to compute.
+        # Separate from `prefill_scheduled`, which covers only the running loop.
+        prefill_admitted = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
 
@@ -753,27 +800,25 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.new_step_starts()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
-        # all prefill compute unless saturated.
+        # all prefill compute unless saturated; the delayer bounds its own holds
+        # and the cross-DP hold decides for itself.
+        # Only a rank with a decode to run defers: a rank left with an empty
+        # batch while its DP peers step can hang the engine.
+        hold = self.prefill_hold
         defer_prefills = (
-            throttle_prefills and not self.prefill_capacity_bound
+            hold.hold
+            if hold is not None
+            else throttle_prefills
+            and (self.prefill_delayer_enabled or not self.prefill_capacity_bound)
         ) and any(not r.is_prefill_chunk for r in self.running)
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
-        num_eligible_reqs = num_running + num_waiting
-        long_prefill_token_threshold = (
-            self.scheduler_config.long_prefill_token_threshold
-            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
-            else 0
+        long_prefill_token_threshold = self._effective_long_prefill_threshold(
+            num_running + num_waiting
         )
-        if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
-            # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
-            long_prefill_token_threshold = max(
-                long_prefill_token_threshold, input_budget // num_eligible_reqs
-            )
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1038,6 +1083,7 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
+        stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
@@ -1259,6 +1305,9 @@ class Scheduler(SchedulerInterface):
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
+
+                    if self.prefill_hold is not None:
+                        self.prefill_hold.on_lookup(request, num_computed_tokens)
 
                     # Computed tokens after the replay rewind applied later by
                     # _mark_prefix_replay; must match its calculation.
@@ -1512,6 +1561,7 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    stopped_on_kv = True
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1631,6 +1681,9 @@ class Scheduler(SchedulerInterface):
                     scheduled_spec_decode_tokens[request_id] = [
                         -1
                     ] * self.num_spec_tokens
+                # Matches the deferral gate in the waiting loop, so a full prefix
+                # hit or a remote-KV resume (one token left) is not a prefill.
+                prefill_admitted |= num_computed_tokens < request.num_tokens - 1
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
@@ -1668,10 +1721,14 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+        if not defer_prefills:
+            self.prefill_kv_stopped = stopped_on_kv
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if self.prefill_delayer_enabled and (prefill_scheduled or prefill_admitted):
+            self.delayer_prefill_ran = True
 
         assert token_budget >= 0
         assert input_budget >= 0
@@ -1811,6 +1868,8 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if hold is not None:
+            hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
@@ -2350,6 +2409,9 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+
+        if self.prefill_hold is not None:
+            self.prefill_hold.on_step_finished(scheduler_output)
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -3102,6 +3164,71 @@ class Scheduler(SchedulerInterface):
             + len(self.async_kv_waiting)
         )
 
+    def prefill_delayer_state(self, hold_budget: int) -> PrefillDelayerState:
+        """This rank's report to the cross-DP prefill delayer. `hold_budget`
+        is the number of steps left before the current hold is released."""
+        token_budget = self.scheduler_config.max_num_batched_tokens
+        pending = decodes = partial = 0
+        for request in self.running:
+            if request.is_prefill_chunk:
+                partial = 1
+                pending += max(request.num_tokens - request.num_computed_tokens, 0)
+            else:
+                decodes += 1
+
+        kv_usage = self.kv_cache_manager.usage
+        can_admit = (
+            len(self.running) < self.max_num_running_reqs and kv_usage < KV_HIGH_USAGE
+        )
+        max_wait_ms = self.scheduler_config.prefill_max_wait_ms
+        oldest_arrival = float("inf")
+        has_waiting = False
+        for request in itertools.chain(
+            self.kv_holding_waiting, self.async_kv_waiting, self.waiting
+        ):
+            if request in self.deferred_waiting:
+                continue
+            has_waiting = True
+            if max_wait_ms is not None:
+                oldest_arrival = min(oldest_arrival, request.arrival_time)
+            elif not can_admit or pending >= token_budget:
+                break
+            if can_admit and pending < token_budget:
+                pending += max(request.num_tokens - request.num_computed_tokens, 0)
+
+        prefillable = bool(partial) or (has_waiting and can_admit)
+        blocked = not prefillable and (has_waiting or bool(self.deferred_waiting))
+        unreachable = False
+        if not prefillable and not blocked:
+            # Steps until a decode reaches max_tokens if every draft is accepted
+            # (EOS may come sooner).
+            tokens_per_step = 1 + self.num_spec_tokens
+            unreachable = all(
+                cdiv(r.max_tokens - r.num_output_tokens, tokens_per_step) > hold_budget
+                for r in self.running
+                if not r.is_prefill_chunk
+            )
+        queue_hot = (
+            prefillable
+            and max_wait_ms is not None
+            and (time.time() - oldest_arrival) * 1000 >= max_wait_ms
+        )
+        state = PrefillDelayerState(
+            prefillable=int(prefillable),
+            blocked=int(blocked),
+            unreachable=int(unreachable),
+            pending_tokens=min(pending, token_budget) if prefillable else 0,
+            decodes=decodes,
+            kv_high=int(prefillable and kv_usage >= KV_HIGH_USAGE),
+            partial=partial,
+            queue_hot=int(queue_hot),
+            prefill_ran=int(self.delayer_prefill_ran),
+            arrived=self.delayer_arrived,
+        )
+        self.delayer_prefill_ran = False
+        self.delayer_arrived = 0
+        return state
+
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return self.kv_cache_manager.usage
@@ -3131,6 +3258,8 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if self.prefill_delayer_enabled:
+                self.delayer_arrived += 1
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3146,6 +3275,72 @@ class Scheduler(SchedulerInterface):
 
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
+
+    def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
+        threshold = (
+            self.scheduler_config.long_prefill_token_threshold
+            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
+            else 0
+        )
+        if threshold > 0 and self.adaptive_long_prefill_threshold:
+            # Floor the cap at a fair share of the input budget so it never
+            # cuts a request below max_num_batched_tokens / num requests.
+            threshold = max(
+                threshold,
+                self.scheduler_config.max_num_batched_tokens // num_eligible_reqs,
+            )
+        return threshold
+
+    def _prefill_queue_state(self) -> PrefillQueueState:
+        num_running, num_waiting = self.get_request_counts()
+        return PrefillQueueState(
+            self.running,
+            # HiSparse also tracks async KV loads parked in kv_holding_waiting.
+            [r for r in self._inflight_prefills if r.status == RequestStatus.RUNNING],
+            self._startable_waiting,
+            num_waiting,
+            # Sessions waiting for their next streaming input keep their slots.
+            self.max_num_active_reqs - self.num_waiting_for_streaming_input,
+            self.kv_cache_manager.get_num_cached_tokens,
+            self.kv_cache_manager.block_pool.get_num_free_blocks()
+            - self._inflight_prefill_reserved_blocks()
+            if self.prefill_kv_stopped
+            else None,
+            self._num_blocks_to_admit,
+            self._effective_long_prefill_threshold(num_running + num_waiting),
+        )
+
+    def _num_blocks_to_admit(self, request: Request, cached_tokens: int) -> int:
+        """Roughly the KV blocks a waiting request needs to be admitted: those
+        of its full sequence it lacks, less its prefix hit's share."""
+        blocks = self._request_remaining_blocks(request)
+        if request.num_computed_tokens or not cached_tokens:
+            return blocks
+        return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
+
+    def _startable_waiting(self) -> Iterator[Request]:
+        """Waiting requests that can start now, in the order `schedule` admits
+        them: `kv_holding_waiting` first, then `waiting` and `async_kv_waiting`
+        merged as `_next_waiting_queue` picks."""
+        merged = heapq.merge(
+            self.waiting,
+            self.async_kv_waiting,
+            key=None
+            if self.policy == SchedulingPolicy.PRIORITY
+            else lambda r: r.arrival_time,
+        )
+        return filter(
+            self._can_start_waiting, itertools.chain(self.kv_holding_waiting, merged)
+        )
+
+    def dp_row(self) -> Sequence[float] | None:
+        return None if self.prefill_hold is None else self.prefill_hold.local_row()
+
+    def update_from_dp_rows(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
+        assert self.prefill_hold is not None
+        self.prefill_hold.update(rows)
+        if idle:
+            self.prefill_hold.reset()
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -3723,6 +3918,19 @@ class Scheduler(SchedulerInterface):
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
+
+    def _can_start_waiting(self, request: Request) -> bool:
+        """Whether `_handle_blocked_waiting_request` and the stale-output guard
+        would let `request` proceed, without promoting it."""
+        if request.num_stale_output_tokens and not request.drop_stale_output:
+            return False
+        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            return request.request_id in self.finished_recving_kv_req_ids
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            struct_output_req = request.structured_output_request
+            grammar = struct_output_req.grammar if struct_output_req else None
+            return grammar is not None and not isinstance(grammar, Exception)
+        return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if

@@ -113,7 +113,7 @@ from vllm.config.parallel import (
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
 )
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import PrefillSchedulePolicy, SchedulerPolicy
 from vllm.config.utils import get_field, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
@@ -696,10 +696,16 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    prefill_hold_ttft_target: float | None = SchedulerConfig.prefill_hold_ttft_target
+    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
+    prefill_schedule_policy: PrefillSchedulePolicy = (
+        SchedulerConfig.prefill_schedule_policy
+    )
+    prefill_max_wait_ms: float | None = SchedulerConfig.prefill_max_wait_ms
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1802,12 +1808,27 @@ class EngineArgs:
             **scheduler_kwargs["prefill_schedule_interval"],
         )
         scheduler_group.add_argument(
+            "--prefill-hold-ttft-target",
+            **scheduler_kwargs["prefill_hold_ttft_target"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-ttft-weight",
+            **scheduler_kwargs["prefill_hold_ttft_weight"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
         )
         scheduler_group.add_argument(
             "--cache-aware-admission-threshold",
             **scheduler_kwargs["cache_aware_admission_threshold"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-schedule-policy",
+            **scheduler_kwargs["prefill_schedule_policy"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-max-wait-ms", **scheduler_kwargs["prefill_max_wait_ms"]
         )
         scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
@@ -2695,8 +2716,12 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            prefill_hold_ttft_target=self.prefill_hold_ttft_target,
+            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            prefill_schedule_policy=self.prefill_schedule_policy,
+            prefill_max_wait_ms=self.prefill_max_wait_ms,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,
