@@ -230,6 +230,9 @@ def forward_parts(
     shared = moe.shared_experts
     if not moe.use_mega_moe or shared is None or shared.akr is None:
         return None
+    fused = getattr(moe.experts, "akr", None)
+    if getattr(fused, "sw", None) is not None and fused.serves(x.shape[0]):
+        return None  # the fused EP launch runs the shared expert
     act = shared.akr.activation(shared, x, x_quant)
     if act is None:
         return None

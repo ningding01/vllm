@@ -128,13 +128,22 @@ def expert_parallel_blocker(world: int, hidden: int, inter: int, top_k: int, exp
 
 
 def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter: int, top_k: int,
-                    experts_per_rank: int = 48):  # fmt: skip
+                    experts_per_rank: int = 48, shared: bool = False):  # fmt: skip
     """One rank's fused EP MoE (IPC pool, control words, scratch): a collective, created on every rank before graph
     capture, one per process for every layer. ``ep(x, x_scales, w, topk_weights, topk_ids, out=None,
     rows_hint=None)`` runs a layer; every rank calls every layer (an idle rank with 0 rows), one call in flight per
-    device; ``ep.warm_up(w)`` compiles every token tier (a collective)."""
+    device; ``ep.warm_up(w)`` compiles every token tier (a collective). ``shared``: every call also runs the layer's
+    FP8 shared expert (``sw=fused_ep_shared_weights(..)``, also to ``warm_up``) and adds it to the output."""
     key = (world, hidden, inter, top_k)
-    return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank)
+    return _FUSED_EP.package(key).ExpertParallel(rank, world, group, device, epr=experts_per_rank, shared=shared)
+
+
+def fused_ep_shared_weights(w13, w13_scale, w2, w2_scale, *, world: int, top_k: int, hidden: int | None = None,
+                            inter: int | None = None):  # fmt: skip
+    """One layer's shared expert for ``expert_parallel(shared=True)`` (a copy): row-major e4m3 ``w13 [2 I, H]`` (gate
+    rows, then up rows) and ``w2 [H, I]`` with e8m0 scales per row and 32 K (``[2 I, H / 32]``, ``[H, I / 32]``)."""
+    key = (world, hidden or w13.shape[1], inter or w13.shape[0] // 2, top_k)
+    return _FUSED_EP.package(key).SharedWeights.from_row_major(w13, w13_scale, w2, w2_scale)
 
 
 def fused_ep_expert_weights(w13, w13_scale, w2, w2_scale, *, world: int, top_k: int, hidden: int | None = None,

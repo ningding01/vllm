@@ -891,6 +891,10 @@ class DeepseekV4MoE(nn.Module):
         shared_experts = self.shared_experts
         if shared_experts is None:
             return self._forward_mega_moe_routed(hidden_states, input_ids, x_quant)
+        fused = getattr(self.experts, "akr", None)
+        if getattr(fused, "sw", None) is not None and fused.serves(hidden_states.shape[0]):
+            # amd_kernels fused EP8 runs the shared expert in its launch
+            return self._forward_mega_moe_routed(hidden_states, input_ids, x_quant)
         events = self.shared_experts_events
         if (
             events is None

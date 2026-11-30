@@ -212,8 +212,9 @@ def fused_ep_unsupported_reason(experts, max_tokens: int) -> str | None:
     )
 
 
-def fused_ep_context(experts) -> Any:
-    """The expert-parallel pools of this process (a collective)."""
+def fused_ep_context(experts, shared: bool = False) -> Any:
+    """The expert-parallel pools of this process (a collective); ``shared``: its
+    calls also run the layers' FP8 shared expert (`fused_ep_shared_weights`)."""
     from vllm.distributed import get_ep_group
 
     ep = get_ep_group()
@@ -226,6 +227,7 @@ def fused_ep_context(experts) -> Any:
         inter=experts.intermediate_size,
         top_k=experts.top_k,
         experts_per_rank=experts.num_local_experts,
+        shared=shared,
     )
 
 
@@ -246,12 +248,61 @@ def fused_ep_weights(experts) -> Any:
     )
 
 
-def fused_ep_moe(ep, weights, x, x_quant, topk_weights, topk_ids, *, rows: int):
+def _row_major_fp8(linear) -> torch.Tensor:
+    """The linear's e4m3 weight row-major: the MXFP8 linear preshuffles it in
+    place for AITER's FlyDSL GEMMs ((16, 16) tiles of 16 bytes), undone here."""
+    w = linear.weight.data
+    shuffled = getattr(linear, "weight_preshuffled", None)
+    if shuffled is None or shuffled.data_ptr() != w.data_ptr():
+        return w.contiguous()
+    n, k = w.shape
+    v = w.view(torch.uint8).view(n // 16, k // 32, 2, 16, 16)
+    return v.permute(0, 3, 1, 2, 4).reshape(n, k).view(w.dtype)
+
+
+def fused_ep_shared_weights(experts, mlp) -> Any | None:
+    """The shared expert `mlp` of the layer of `experts` for the fused EP
+    kernel (a copy in its FP8 layout), or None where it is not an FP8 shared
+    expert of the routed experts' shape clamped at 10."""
+    from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    h, inter = experts.hidden_size, experts.intermediate_size
+    if (
+        not isinstance(mlp.act_fn, SiluAndMulWithClamp)
+        or mlp.act_fn.swiglu_limit != 10.0
+        or gate_up.weight.dtype != torch.float8_e4m3fn
+        or down.weight.dtype != torch.float8_e4m3fn
+        or tuple(gate_up.weight.shape) != (2 * inter, h)
+        or tuple(down.weight.shape) != (h, inter)
+        or getattr(gate_up, "weight_scale", None) is None
+        or getattr(down, "weight_scale", None) is None
+    ):
+        return None
+    return _moe().fused_ep_shared_weights(
+        _row_major_fp8(gate_up),
+        _row_scales(gate_up),
+        _row_major_fp8(down),
+        _row_scales(down),
+        world=experts.ep_size,
+        top_k=experts.top_k,
+        hidden=h,
+        inter=inter,
+    )
+
+
+def fused_ep_moe(ep, weights, x, x_quant, topk_weights, topk_ids, *, rows: int, sw=None):
     if x_quant is not None:
         return ep(
-            x_quant.data, x_quant.scale, weights, topk_weights, topk_ids, rows_hint=rows
+            x_quant.data,
+            x_quant.scale,
+            weights,
+            topk_weights,
+            topk_ids,
+            rows_hint=rows,
+            sw=sw,
         )
-    return ep(x, None, weights, topk_weights, topk_ids, rows_hint=rows)
+    return ep(x, None, weights, topk_weights, topk_ids, rows_hint=rows, sw=sw)
 
 
 # ---------------------------------------------------------------- attention

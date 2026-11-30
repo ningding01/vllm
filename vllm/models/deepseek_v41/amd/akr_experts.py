@@ -12,6 +12,7 @@ Building the expert-parallel context and its warm-up are collectives too; both
 run at load on every rank in the same order, before graph capture.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -24,6 +25,14 @@ logger = init_logger(__name__)
 
 # rows per rank the kernel takes (the DP-group maximum decides)
 MAX_ROWS = 1024
+# the layers' FP8 shared expert runs inside the fused launch (its MLP is then
+# skipped wherever the launch serves): VLLM_AKR_FUSE_SHARED=1
+FUSE_SHARED = os.environ.get("VLLM_AKR_FUSE_SHARED", "0") == "1"
+# check the first N fused calls (all layers) against the routed-only launch +
+# the stock shared expert, logging cosine and max difference (a second
+# context; needs --enforce-eager): VLLM_AKR_FUSE_SHARED_CHECK=N
+FUSE_SHARED_CHECK = int(os.environ.get("VLLM_AKR_FUSE_SHARED_CHECK", "0"))
+_checked = [0]
 
 
 def unsupported_reason(experts) -> str | None:
@@ -39,9 +48,13 @@ def unsupported_reason(experts) -> str | None:
 class FusedEp8:
     """`DeepseekV4AiterMegaMoEExperts.akr` of one layer."""
 
-    def __init__(self, ep, weights) -> None:
+    def __init__(self, ep, weights, sw=None, check=None) -> None:
         self.ep = ep
         self.weights = weights
+        # the shared expert, fused (None: the layer runs it on its own)
+        self.sw = sw
+        # (routed-only context, shared MLP, layer name) for FUSE_SHARED_CHECK
+        self.check = check
 
     def serves(self, m: int) -> bool:
         return m <= MAX_ROWS and akr_config.serves("fused_ep8", akr_config.dp_rows(m))
@@ -56,7 +69,7 @@ class FusedEp8:
         m = hidden_states.shape[0]
         if not self.serves(m):
             return None
-        return akr_kernels.fused_ep_moe(
+        out = akr_kernels.fused_ep_moe(
             self.ep,
             self.weights,
             hidden_states,
@@ -64,7 +77,35 @@ class FusedEp8:
             topk_weights,
             topk_ids,
             rows=akr_config.dp_rows(m),
+            sw=self.sw,
         )
+        # every rank counts the same calls: the reference launch is a collective
+        if self.check is not None and _checked[0] < FUSE_SHARED_CHECK:
+            _checked[0] += 1
+            ref_ep, mlp, name = self.check
+            routed = akr_kernels.fused_ep_moe(
+                ref_ep,
+                self.weights,
+                hidden_states,
+                x_quant,
+                topk_weights,
+                topk_ids,
+                rows=akr_config.dp_rows(m),
+            )
+            ref = routed + mlp(hidden_states, x_quant)
+            a, b = out.float(), ref.float()
+            cos = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), 0)
+            rows = torch.nn.functional.cosine_similarity(a, b, 1) if m else cos
+            logger.info(
+                "fused shared check %s m=%d cos=%.7f min_row=%.6f max|d|=%.4g max|ref|=%.4g",
+                name,
+                m,
+                cos.item(),
+                rows.min().item() if m else 1.0,
+                (a - b).abs().max().item() if m else 0.0,
+                b.abs().max().item() if m else 0.0,
+            )
+        return out
 
 
 # expert-parallel contexts of this process, by layer geometry
@@ -103,16 +144,53 @@ def post_load(model) -> None:
             first.num_local_experts,
         )
     layers = [e for e in layers if e.num_local_experts == first.num_local_experts]
+    shared = _shared_mlps(model, layers) if FUSE_SHARED else None
     key = (
         first.hidden_size,
         first.intermediate_size,
         first.top_k,
         first.num_local_experts,
+        shared is not None,
     )
     if key not in _contexts:
-        _contexts[key] = akr_kernels.fused_ep_context(first)
+        _contexts[key] = akr_kernels.fused_ep_context(first, shared is not None)
     ep = _contexts[key]
-    for experts in layers:
-        experts.akr = FusedEp8(ep, akr_kernels.fused_ep_weights(experts))
-    ep.warm_up(first.akr.weights)
-    logger.info("amd_kernels fused_ep8 on %d layers", len(layers))
+    ref_ep = None
+    if shared is not None and FUSE_SHARED_CHECK:
+        ref_ep = akr_kernels.fused_ep_context(first, False)
+    for i, experts in enumerate(layers):
+        sw = None
+        if shared is not None:
+            sw = akr_kernels.fused_ep_shared_weights(experts, shared[i])
+        check = None if ref_ep is None else (ref_ep, shared[i], experts.prefix)
+        experts.akr = FusedEp8(ep, akr_kernels.fused_ep_weights(experts), sw, check)
+    ep.warm_up(first.akr.weights, first.akr.sw)
+    if ref_ep is not None:
+        ref_ep.warm_up(first.akr.weights)
+    logger.info(
+        "amd_kernels fused_ep8 on %d layers%s",
+        len(layers),
+        ", shared expert fused (FP8)" if shared is not None else "",
+    )
+
+
+def _shared_mlps(model, layers) -> list | None:
+    """The shared expert of every layer in `layers` (the MoE block that holds
+    them), or None unless all have an FP8 one the kernel takes: one context
+    serves every layer, with or without it."""
+    owner = {}
+    for mod in model.modules():
+        experts = getattr(mod, "experts", None)
+        if experts is not None and getattr(mod, "shared_experts", None) is not None:
+            owner[id(experts)] = mod.shared_experts
+    mlps = [owner.get(id(e)) for e in layers]
+    from vllm.models.deepseek_v41.amd.akr_kernels import fused_ep_shared_weights
+
+    if any(m is None for m in mlps):
+        logger.warning("amd_kernels fused_ep8: shared expert not fused (a layer has none)")
+        return None
+    probe = fused_ep_shared_weights(layers[0], mlps[0])
+    if probe is None:
+        logger.warning("amd_kernels fused_ep8: shared expert not fused (not an FP8 clamped-SwiGLU MLP)")
+        return None
+    return mlps
