@@ -248,46 +248,72 @@ def fused_ep_weights(experts) -> Any:
     )
 
 
-def _row_major_fp8(linear) -> torch.Tensor:
-    """The linear's e4m3 weight row-major: the MXFP8 linear preshuffles it in
-    place for AITER's FlyDSL GEMMs ((16, 16) tiles of 16 bytes), undone here."""
-    w = linear.weight.data
+def _aiter_preshuffled(linear) -> bool:
+    """Whether the linear's e4m3 weight is exactly AITER's (16, 16) preshuffle of
+    the checkpoint, in place: the MXFP8 linear's own preshuffle
+    (`weight_preshuffled` is the weight) and no other path's on top of it."""
+    w = getattr(linear, "weight", None)
     shuffled = getattr(linear, "weight_preshuffled", None)
-    if shuffled is None or shuffled.data_ptr() != w.data_ptr():
-        return w.contiguous()
-    n, k = w.shape
-    v = w.view(torch.uint8).view(n // 16, k // 32, 2, 16, 16)
-    return v.permute(0, 3, 1, 2, 4).reshape(n, k).view(w.dtype)
+    return (
+        w is not None
+        and shuffled is not None
+        and shuffled.data_ptr() == w.data_ptr()
+        and w.is_contiguous()
+        and not getattr(linear, "aiter_bpreshuffled", False)
+    )
 
 
-def fused_ep_shared_weights(experts, mlp) -> Any | None:
-    """The shared expert `mlp` of the layer of `experts` for the fused EP
-    kernel (a copy in its FP8 layout), or None where it is not an FP8 shared
-    expert of the routed experts' shape clamped at 10."""
+def _e8m0_blocks(linear) -> bool:
+    """Whether the linear's scales are e8m0 per 32 K (32 x 32 blocks or rows)."""
+    n, k = linear.weight.shape
+    s = getattr(linear, "weight_scale", None)
+    return (
+        s is not None
+        and s.element_size() == 1
+        and tuple(s.shape) in ((n // 32, k // 32), (n, k // 32))
+    )
+
+
+def fused_ep_shared_blocker(experts, mlp) -> str | None:
+    """Why the fused EP kernel cannot run the shared expert `mlp` of the layer
+    of `experts` (None: it can). The kernel reads the linears' weights as they
+    are, so only a layout it knows qualifies."""
     from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 
     gate_up, down = mlp.gate_up_proj, mlp.down_proj
     h, inter = experts.hidden_size, experts.intermediate_size
-    if (
-        not isinstance(mlp.act_fn, SiluAndMulWithClamp)
-        or mlp.act_fn.swiglu_limit != 10.0
-        or gate_up.weight.dtype != torch.float8_e4m3fn
-        or down.weight.dtype != torch.float8_e4m3fn
-        or tuple(gate_up.weight.shape) != (2 * inter, h)
-        or tuple(down.weight.shape) != (h, inter)
-        or getattr(gate_up, "weight_scale", None) is None
-        or getattr(down, "weight_scale", None) is None
-    ):
-        return None
+    if not isinstance(mlp.act_fn, SiluAndMulWithClamp) or mlp.act_fn.swiglu_limit != 10.0:
+        return "not a SwiGLU clamped at 10"
+    if gate_up.weight.dtype != torch.float8_e4m3fn or down.weight.dtype != torch.float8_e4m3fn:
+        return "weights are not e4m3"
+    if tuple(gate_up.weight.shape) != (2 * inter, h) or tuple(down.weight.shape) != (h, inter):
+        return f"shape {tuple(gate_up.weight.shape)} / {tuple(down.weight.shape)}"
+    if not (_e8m0_blocks(gate_up) and _e8m0_blocks(down)):
+        return "scales are not e8m0 per 32 K"
+    if getattr(mlp, "_gateup_scale", None) is not None:
+        return "gate_up preshuffled by DeepseekV4MLP"
+    if not (_aiter_preshuffled(gate_up) and _aiter_preshuffled(down)):
+        return "weights not in the MXFP8 linear's AITER (16, 16) preshuffle"
+    return _moe().expert_parallel_shared_blocker(
+        experts.ep_size, h, inter, experts.top_k, experts.num_local_experts
+    )
+
+
+def fused_ep_shared_weights(experts, mlp) -> Any:
+    """The shared expert `mlp` for the fused EP kernel: its linears' weights as
+    they are (no copy) and their scales (a small copy); check
+    `fused_ep_shared_blocker` first."""
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
     return _moe().fused_ep_shared_weights(
-        _row_major_fp8(gate_up),
+        gate_up.weight.data,
         _row_scales(gate_up),
-        _row_major_fp8(down),
+        down.weight.data,
         _row_scales(down),
         world=experts.ep_size,
         top_k=experts.top_k,
-        hidden=h,
-        inter=inter,
+        hidden=experts.hidden_size,
+        inter=experts.intermediate_size,
+        preshuffled=True,
     )
 
 

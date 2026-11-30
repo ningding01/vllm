@@ -59,6 +59,11 @@ class FusedEp8:
     def serves(self, m: int) -> bool:
         return m <= MAX_ROWS and akr_config.serves("fused_ep8", akr_config.dp_rows(m))
 
+    def runs_shared(self, m: int) -> bool:
+        """Whether this layer's launch at `m` rows includes the shared expert
+        (the layer then skips its shared MLP): the one test every caller uses."""
+        return self.sw is not None and self.serves(m)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -144,53 +149,75 @@ def post_load(model) -> None:
             first.num_local_experts,
         )
     layers = [e for e in layers if e.num_local_experts == first.num_local_experts]
-    shared = _shared_mlps(model, layers) if FUSE_SHARED else None
+    # Like DeepGEMM MegaMoE, each layer decides on its own whether its launch
+    # runs the shared expert; a layer that does not runs its shared MLP. The
+    # context can run the shared expert when any layer does (routed-only calls
+    # stay valid on it).
+    sws = _shared_weights(model, layers) if FUSE_SHARED else [None] * len(layers)
+    any_shared = any(sw is not None for sw in sws)
     key = (
         first.hidden_size,
         first.intermediate_size,
         first.top_k,
         first.num_local_experts,
-        shared is not None,
+        any_shared,
     )
     if key not in _contexts:
-        _contexts[key] = akr_kernels.fused_ep_context(first, shared is not None)
+        _contexts[key] = akr_kernels.fused_ep_context(first, any_shared)
     ep = _contexts[key]
     ref_ep = None
-    if shared is not None and FUSE_SHARED_CHECK:
-        ref_ep = akr_kernels.fused_ep_context(first, False)
+    if any_shared and FUSE_SHARED_CHECK:
+        if _enforce_eager():
+            ref_ep = akr_kernels.fused_ep_context(first, False)
+        else:
+            logger.warning(
+                "VLLM_AKR_FUSE_SHARED_CHECK ignored: the check needs --enforce-eager"
+            )
+    mlps = _shared_mlps(model, layers)
     for i, experts in enumerate(layers):
-        sw = None
-        if shared is not None:
-            sw = akr_kernels.fused_ep_shared_weights(experts, shared[i])
-        check = None if ref_ep is None else (ref_ep, shared[i], experts.prefix)
-        experts.akr = FusedEp8(ep, akr_kernels.fused_ep_weights(experts), sw, check)
-    ep.warm_up(first.akr.weights, first.akr.sw)
+        check = None
+        if ref_ep is not None and sws[i] is not None:
+            check = (ref_ep, mlps[i], experts.prefix)
+        experts.akr = FusedEp8(ep, akr_kernels.fused_ep_weights(experts), sws[i], check)
+    shared_sw = next((sw for sw in sws if sw is not None), None)
+    ep.warm_up(first.akr.weights, shared_sw, routed=not all(sw is not None for sw in sws))
     if ref_ep is not None:
         ref_ep.warm_up(first.akr.weights)
+    n_shared = sum(sw is not None for sw in sws)
     logger.info(
         "amd_kernels fused_ep8 on %d layers%s",
         len(layers),
-        ", shared expert fused (FP8)" if shared is not None else "",
+        f", shared expert fused (FP8) on {n_shared}" if FUSE_SHARED else "",
     )
 
 
-def _shared_mlps(model, layers) -> list | None:
-    """The shared expert of every layer in `layers` (the MoE block that holds
-    them), or None unless all have an FP8 one the kernel takes: one context
-    serves every layer, with or without it."""
+def _shared_mlps(model, layers) -> list:
+    """The shared expert of every layer in `layers` (from the MoE block that
+    holds them; None for a layer without one)."""
     owner = {}
     for mod in model.modules():
         experts = getattr(mod, "experts", None)
         if experts is not None and getattr(mod, "shared_experts", None) is not None:
             owner[id(experts)] = mod.shared_experts
-    mlps = [owner.get(id(e)) for e in layers]
-    from vllm.models.deepseek_v41.amd.akr_kernels import fused_ep_shared_weights
+    return [owner.get(id(e)) for e in layers]
 
-    if any(m is None for m in mlps):
-        logger.warning("amd_kernels fused_ep8: shared expert not fused (a layer has none)")
-        return None
-    probe = fused_ep_shared_weights(layers[0], mlps[0])
-    if probe is None:
-        logger.warning("amd_kernels fused_ep8: shared expert not fused (not an FP8 clamped-SwiGLU MLP)")
-        return None
-    return mlps
+
+def _shared_weights(model, layers) -> list:
+    """Per layer, its shared expert for the fused launch, or None (logged) where
+    the kernel cannot take it."""
+    sws = []
+    for experts, mlp in zip(layers, _shared_mlps(model, layers)):
+        why = "no shared expert" if mlp is None else akr_kernels.fused_ep_shared_blocker(experts, mlp)
+        if why is None:
+            sws.append(akr_kernels.fused_ep_shared_weights(experts, mlp))
+        else:
+            logger.info_once("amd_kernels fused_ep8: shared expert of %s not fused: %s", experts.prefix, why)
+            sws.append(None)
+    return sws
+
+
+def _enforce_eager() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    return bool(cfg is not None and cfg.model_config.enforce_eager)

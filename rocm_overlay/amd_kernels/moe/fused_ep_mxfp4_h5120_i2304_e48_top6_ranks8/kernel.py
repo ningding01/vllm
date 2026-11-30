@@ -368,7 +368,10 @@ def _gemm1_tile(*, world, epr, kw, pf, bm, ni, nbuf, nwv, hot=False, w8=False, s
             ad = [(tok[mi] * H + kk * (kt * 128) + q16 * 16) // 4 for mi in range_constexpr(mr)]
             sd = [tok[mi] * (H // 32) // 4 + kk * kt for mi in range_constexpr(mr)]
             wstep = 2048 if w8 else 1024  # weight bytes of one 16-column tile per 128-K step
-            wd = [[(((col // 16 + j) * 2 + gu) * KT1 * wstep + q16 * 256 + l16 * 16) // 4 + kk * kt * (wstep // 4)
+            # FP4: gate and up tiles interleaved per 16 columns; FP8 (the shared expert's gate_up linear as AITER
+            # preshuffled it, (16, 16)): all gate tiles, then all up tiles
+            wd = [[((((gu * (I // 16) + col // 16 + j) if w8 else ((col // 16 + j) * 2 + gu)) * KT1 * wstep
+                     + q16 * 256 + l16 * 16) // 4 + kk * kt * (wstep // 4))
                    for gu in range_constexpr(2)] for j in range_constexpr(ni)]
             wexp = 0 if w8 else expert
             swd = [((wexp * (I // 16) + col // 16 + j) * (KT1 // 2)) * 64 + q16 * 16 + l16 + kk * (kt // 2) * 64

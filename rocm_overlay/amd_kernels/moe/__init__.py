@@ -139,11 +139,22 @@ def expert_parallel(rank: int, world: int, group, device, *, hidden: int, inter:
 
 
 def fused_ep_shared_weights(w13, w13_scale, w2, w2_scale, *, world: int, top_k: int, hidden: int | None = None,
-                            inter: int | None = None):  # fmt: skip
-    """One layer's shared expert for ``expert_parallel(shared=True)`` (a copy): row-major e4m3 ``w13 [2 I, H]`` (gate
-    rows, then up rows) and ``w2 [H, I]`` with e8m0 scales per row and 32 K (``[2 I, H / 32]``, ``[H, I / 32]``)."""
+                            inter: int | None = None, preshuffled: bool = False):  # fmt: skip
+    """One layer's shared expert for ``expert_parallel(shared=True)``: e4m3 ``w13 [2 I, H]`` (gate rows, then up rows)
+    and ``w2 [H, I]`` with e8m0 scales per row and 32 K (``[2 I, H / 32]``, ``[H, I / 32]``). Row-major weights are
+    copied into the kernel layout; ``preshuffled``: the weights as an MXFP8 linear holds them after AITER's
+    ``shuffle_weight(w, (16, 16))``, used as they are (no copy)."""
     key = (world, hidden or w13.shape[1], inter or w13.shape[0] // 2, top_k)
-    return _FUSED_EP.package(key).SharedWeights.from_row_major(w13, w13_scale, w2, w2_scale)
+    sw = _FUSED_EP.package(key).SharedWeights
+    if preshuffled:
+        return sw.from_preshuffled(w13, w13_scale, w2, w2_scale)
+    return sw.from_row_major(w13, w13_scale, w2, w2_scale)
+
+
+def expert_parallel_shared_blocker(world: int, hidden: int, inter: int, top_k: int,
+                                   experts_per_rank: int) -> str | None:  # fmt: skip
+    """None when ``expert_parallel(shared=True)`` can run the shared expert in the launch."""
+    return _FUSED_EP.package((world, hidden, inter, top_k)).host.shared_blocker(experts_per_rank)
 
 
 def fused_ep_expert_weights(w13, w13_scale, w2, w2_scale, *, world: int, top_k: int, hidden: int | None = None,
