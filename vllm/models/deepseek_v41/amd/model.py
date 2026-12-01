@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 from functools import partial
@@ -91,7 +92,7 @@ from vllm.models.deepseek_v41.amd.ops.hc_broadcast import hc_broadcast
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
-from vllm.platforms.rocm import on_gfx942
+from vllm.platforms.rocm import on_gfx942, on_gfx950
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -1770,7 +1771,36 @@ class DeepseekV41LLMForCausalLM(
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
+        self._pad_lm_head_rows()
         akr_hooks.run_post_load(self)
+
+    def _pad_lm_head_rows(self) -> None:
+        """Give the LM head weight a row stride 128 B past a multiple of 2 KB
+        (vLLM #55090 on gfx11): rows a power-of-two apart otherwise land on
+        the same L2/MALL channels. On MI355X hipBLASLt's logits GEMM
+        [129280, 5120] gets 4% faster (384 rows 421 -> 403 us, 320 rows
+        348 -> 334 us; 5-6 rows +1%), the same bytes out. The draft shares
+        this Parameter, so it sees the new storage too.
+        VLLM_DSV41_LMHEAD_PAD=0 keeps the contiguous weight."""
+        head = self.lm_head
+        weight = getattr(head, "weight", None)
+        if (
+            os.environ.get("VLLM_DSV41_LMHEAD_PAD", "1") == "0"
+            or not on_gfx950()
+            or not isinstance(weight, torch.Tensor)
+            or weight.dim() != 2
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or (weight.shape[1] * weight.element_size()) % 2048
+        ):
+            return
+        rows, cols = weight.shape
+        pad = 128 // weight.element_size()
+        padded = torch.empty(
+            (rows, cols + pad), dtype=weight.dtype, device=weight.device
+        )
+        padded[:, :cols].copy_(weight)
+        weight.data = padded[:, :cols]
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
