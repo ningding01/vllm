@@ -14,8 +14,8 @@ H, E, TOPK = _kernel.H, _kernel.E, _kernel.TOPK
 
 
 @functools.cache
-def _gemm_exe(a: int, b: int, ksp: int, kw: int, chunk: int, xm: int, xn: int, wshuf: bool = False):
-    return _kernel.compile_router_gemm(a, b, ksp, kw, chunk, xm, xn, wshuf)
+def _gemm_exe(a: int, b: int, ksp: int, kw: int, chunk: int, xm: int, xn: int, wshuf: bool = False, sb: bool = False):
+    return _kernel.compile_router_gemm(a, b, ksp, kw, chunk, xm, xn, wshuf, sb)
 
 
 def shuffle_gate(weight: torch.Tensor) -> torch.Tensor:
@@ -59,30 +59,41 @@ _TILES = (
     (1024, (4, 3, 10, 1, 4, 8, 1)),
 )
 _LARGE = (4, 3, 1, 4, 5, 8, 1)
-# the same for the load-time layout of the gate (``shuffle_gate``): a wave's weight fragment is one 1 KB run
-# (the same random sweep with ``weight_shuffled``)
+# the same for the load-time layout of the gate (``shuffle_gate``): a wave's weight fragment is one 1 KB run.
+# (bound, tile, sb): per bucket the faster of this table's tile and AITER #8367's, each with and without the
+# load-batch ``sched_barrier`` (MI355X, graph replay of 100 distinct inputs; 384 rows 14.56 -> 11.95 us).
 _TILES_SHUF = (
-    (16, (1, 1, 8, 1, 10, 1, 8)),
-    (32, (1, 2, 8, 4, 5, 2, 4)),
-    (48, (1, 3, 10, 4, 4, 1, 8)),
-    (64, (1, 2, 10, 2, 8, 2, 4)),
-    (96, (3, 2, 8, 1, 5, 2, 4)),
-    (128, (2, 3, 8, 4, 5, 4, 2)),
-    (192, (2, 4, 5, 2, 4, 4, 2)),
-    (256, (2, 3, 4, 4, 5, 8, 1)),
-    (384, (3, 2, 8, 1, 5, 2, 4)),
-    (512, (2, 3, 4, 2, 5, 8, 1)),
-    (768, (3, 3, 8, 1, 5, 8, 1)),
-    (1024, (2, 4, 4, 1, 5, 8, 1)),
+    (16, (1, 1, 8, 1, 10, 1, 8), True),
+    (32, (1, 2, 10, 2, 8, 2, 4), False),
+    (48, (1, 3, 10, 4, 4, 1, 8), True),
+    (64, (1, 2, 10, 2, 8, 2, 4), True),
+    (96, (3, 2, 8, 1, 5, 2, 4), True),
+    (128, (1, 3, 8, 1, 1, 4, 2), True),
+    (192, (1, 3, 5, 1, 8, 4, 2), True),
+    (256, (2, 4, 5, 1, 4, 8, 1), True),
+    (384, (3, 3, 8, 1, 5, 8, 1), True),
+    (512, (4, 3, 4, 1, 4, 2, 4), True),
+    (768, (3, 6, 4, 1, 2, 2, 4), True),
+    (1024, (2, 4, 4, 1, 5, 8, 1), True),
 )
 
 
 def _tile(m: int, shuffled: bool = False) -> tuple[int, int, int, int, int, int, int]:
     """(a, b, ksp, kw, chunk, xm, xn) of the GEMM at ``m`` rows."""
-    for bound, tile in _TILES_SHUF if shuffled else _TILES:
-        if m <= bound:
-            return tile
-    return _LARGE
+    return _config(m, shuffled)[0]
+
+
+def _config(m: int, shuffled: bool = False) -> tuple[tuple[int, int, int, int, int, int, int], bool]:
+    """(tile, sb) of the GEMM at ``m`` rows."""
+    if shuffled:
+        for bound, tile, sb in _TILES_SHUF:
+            if m <= bound:
+                return tile, sb
+    else:
+        for bound, tile in _TILES:
+            if m <= bound:
+                return tile, False
+    return _LARGE, False
 
 
 def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None, topk_weights=None, topk_ids=None,
@@ -96,7 +107,7 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
         topk_weights = torch.empty((m, TOPK), dtype=torch.float32, device=dev)
     if topk_ids is None:
         topk_ids = torch.empty((m, TOPK), dtype=torch.int32, device=dev)
-    tile = _tile(m, weight_shuffled)
+    tile, sb = _config(m, weight_shuffled)
     ksp = tile[2]
     if partials is None:
         partials = torch.empty((ksp, m, E), dtype=torch.float32, device=dev)
@@ -114,7 +125,7 @@ def _router_topk(x, weight, bias, routed_scaling_factor=1.5, *, is_padding=None,
         salt = struct.unpack("<i", struct.pack("<I", salt & 0xFFFFFFFF))[0]
     if m:
         stream = torch.cuda.current_stream()
-        _run_compiled(_gemm_exe(*tile, weight_shuffled), x.data_ptr(), weight.data_ptr(), partials.data_ptr(), m, x.stride(0), stream)
+        _run_compiled(_gemm_exe(*tile, weight_shuffled, sb), x.data_ptr(), weight.data_ptr(), partials.data_ptr(), m, x.stride(0), stream)
         _run_compiled(
             _topk_exe(ksp, is_padding is not None, remap_r),
             partials.data_ptr(),

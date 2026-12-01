@@ -28,18 +28,20 @@ PRELOAD_HINTS = {"llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernar
 DPP_TREE = (0xB1, 0x4E, 0x141, 0x140, 0x142, 0x143)  # quad_perm, row_half_mirror, row_mirror, row_bcast 15 / 31
 
 
-def compile_router_gemm(a: int, b: int, ksp: int, kw: int, chunk: int, xm: int, xn: int, wshuf: bool = False):
+def compile_router_gemm(a: int, b: int, ksp: int, kw: int, chunk: int, xm: int, xn: int, wshuf: bool = False, sb: bool = False):
     """``a`` x ``b`` 16-token x 16-expert MFMA tiles per workgroup, k split ``ksp`` ways over workgroups and ``kw`` ways
     over a workgroup's waves; ``chunk`` k-steps loaded per batch. Workgroup i runs on XCD i % 8, which is one of ``xm``
     token slabs x ``xn`` expert slabs, so the XCD's L2 serves its slab's re-reads. ``wshuf``: the gate in the load-time
-    layout [expert tile, k step, lane, 8] (``host.shuffle_gate``), a wave's weight fragment one 1 KB run."""
+    layout [expert tile, k step, lane, 8] (``host.shuffle_gate``), a wave's weight fragment one 1 KB run.
+    ``sb``: a ``sched_barrier`` after each load batch, so the batch issues ahead of the previous batch's MFMAs
+    (AITER #8367)."""
     assert E % (16 * b) == 0 and STEPS % (ksp * kw) == 0 and xm * xn == 8 and E // (16 * b) % xn == 0
     SPW = STEPS // ksp // kw  # k-steps per wave
     assert SPW % chunk == 0
     TM, TN = 16 * a, 16 * b
     NG = E // TN  # expert groups
     NGX = NG // xn  # expert groups per XCD
-    name = f"router_gemm_bf16_h5120_e384_t{TM}x{TN}_s{ksp}_w{kw}_c{chunk}_x{xm}{xn}" + ("_ws" if wshuf else "")
+    name = f"router_gemm_bf16_h5120_e384_t{TM}x{TN}_s{ksp}_w{kw}_c{chunk}_x{xm}{xn}" + ("_ws" if wshuf else "") + ("_sb" if sb else "")
 
     @fx.struct
     class Shared:
@@ -108,8 +110,14 @@ def compile_router_gemm(a: int, b: int, ksp: int, kw: int, chunk: int, xm: int, 
             base = (s * kw + wave) * SPW
             nch = SPW // chunk
             cur = [load(base + j) for j in range_constexpr(chunk)]
+            if const_expr(sb):
+                # without the fence the gfx950 scheduler can sink the 16 B loads next to their MFMAs and lose the
+                # prefetch; whether that pays depends on the tile, so ``host`` picks it per row-count bucket
+                fx.rocdl.sched_barrier(0)
             for c in range_constexpr(nch):
                 nxt = [load(base + (c + 1) * chunk + j) for j in range_constexpr(chunk)] if c + 1 < nch else None
+                if const_expr(sb and c + 1 < nch):
+                    fx.rocdl.sched_barrier(0)
                 for j in range_constexpr(chunk):
                     xs, ws = cur[j]
                     for ai in range_constexpr(a):

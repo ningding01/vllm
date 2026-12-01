@@ -8,6 +8,8 @@ decode changes on this branch replace, in the image's site-packages layout: copy
 
 - `aiter/ops/flydsl/kernels/mega_moe/`: single-kernel MegaMoE for the DSpark draft layers.
 - `amd_kernels/attention/rope_fp8_kv_insert_h64_d512_rot64/`: KV-only RoPE insert (q RoPE moves into the wq_b GEMM).
-- `amd_kernels/moe/router_sqrtsoftplus_top6_h5120_e384/`: logical-to-physical expert remap in the top-6 epilogue.
+- `amd_kernels/moe/router_sqrtsoftplus_top6_h5120_e384/`: logical-to-physical expert remap in the top-6 epilogue;
+  router GEMM tiles of AITER #8367 with a `sched_barrier` per load batch, picked per row-count bucket.
+- `amd_kernels/moe/router_sqrtsoftplus_top3_h5120_e128/`: the same `sched_barrier` for the DSpark draft router.
 - `amd_kernels/moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/`, `amd_kernels/moe/__init__.py`: the shared expert,
   kept in FP8, inside the fused EP8 MoE launch.
