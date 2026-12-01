@@ -292,7 +292,10 @@ def _hash_ids_kernel(
     lookback_col_stride,
     lookback_mask_row_stride,
     lookback_mask_col_stride,
+    DEAD_TOKEN: tl.constexpr = -1,
 ):
+    # DEAD_TOKEN >= 0: a token is dead where its id equals DEAD_TOKEN (the
+    # masks are not read), the same as passing `ids == DEAD_TOKEN` masks.
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
     num_layers = tl.num_programs(1)
@@ -327,9 +330,12 @@ def _hash_ids_kernel(
             input_ids + batch_idx * input_stride, valid & in_batch, other=0
         )
         batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
-        batch_dead = tl.load(
-            dead_mask + batch_idx * mask_stride, valid & in_batch, other=False
-        )
+        if DEAD_TOKEN >= 0:
+            batch_dead = valid & in_batch & (batch_token == DEAD_TOKEN)
+        else:
+            batch_dead = tl.load(
+                dead_mask + batch_idx * mask_stride, valid & in_batch, other=False
+            )
         batch_source = tl.where(batch_dead, dead_id, batch_source)
 
         col = chunk_start - 1 - lookback
@@ -342,13 +348,16 @@ def _hash_ids_kernel(
         )
         known = in_window & (window_token >= 0)
         window_source = tl.load(token_map + window_token, known, other=0)
-        window_dead = tl.load(
-            lookback_dead_mask
-            + req * lookback_mask_row_stride
-            + col * lookback_mask_col_stride,
-            known,
-            other=False,
-        )
+        if DEAD_TOKEN >= 0:
+            window_dead = known & (window_token == DEAD_TOKEN)
+        else:
+            window_dead = tl.load(
+                lookback_dead_mask
+                + req * lookback_mask_row_stride
+                + col * lookback_mask_col_stride,
+                known,
+                other=False,
+            )
         window_source = tl.where(window_dead, dead_id, window_source)
 
         source = tl.where(
@@ -445,15 +454,20 @@ class NgramHashState(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
-        dead_mask: torch.Tensor,
+        dead_mask: torch.Tensor | None,
         lookback_token_ids: torch.Tensor,
-        lookback_dead_mask: torch.Tensor,
+        lookback_dead_mask: torch.Tensor | None,
+        dead_token: int | None = None,
     ) -> torch.Tensor:
         """Compute [tokens, layers, hash columns] int32 n-gram hashes.
 
         History comes from the current chunk, then the runner's lookback
-        window.
+        window. `dead_token`: tokens with this id are dead, in place of the
+        two masks (which may then be None).
         """
+        if dead_token is not None:
+            dead_mask, lookback_dead_mask = input_ids, lookback_token_ids
+        assert dead_mask is not None and lookback_dead_mask is not None
         num_tokens = input_ids.shape[0]
         num_layers, max_ngram = self.multipliers.shape
         num_heads = self.primes.shape[-1]
@@ -491,6 +505,7 @@ class NgramHashState(nn.Module):
             lookback_col_stride=lookback_token_ids.stride(1),
             lookback_mask_row_stride=lookback_dead_mask.stride(0),
             lookback_mask_col_stride=lookback_dead_mask.stride(1),
+            DEAD_TOKEN=-1 if dead_token is None else dead_token,
             num_warps=4,
         )
         return output

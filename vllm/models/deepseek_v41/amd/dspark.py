@@ -62,6 +62,7 @@ from .model import (
 from .mono_decode import flush as mono_flush
 from .mono_decode import link_layers
 from .ops import draft_lm_head
+from .ops.hc_broadcast import hc_broadcast
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -267,7 +268,7 @@ class DSparkDeepseekV4Model(nn.Module):
             inputs_embeds = sp_shard(inputs_embeds)
             input_ids = sp_shard(input_ids)
         # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = hc_broadcast(inputs_embeds, self.hc_mult)
 
         residual = post_mix = res_mix = pre_mix = None
         if not self._mono_linked:

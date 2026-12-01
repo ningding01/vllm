@@ -87,6 +87,7 @@ from vllm.models.deepseek_v41.amd.mono_decode import (
     link_layers,
 )
 from vllm.models.deepseek_v41.amd.mono_decode import flush as mono_flush
+from vllm.models.deepseek_v41.amd.ops.hc_broadcast import hc_broadcast
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
@@ -103,7 +104,7 @@ from ..common.engram import (
     can_share_engram_tables,
     gather_engram_hashes,
 )
-from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -482,7 +483,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             if x.dim() == 2:
                 # First layer: the stream is the embedding broadcast to hc
                 # copies and the identity pre-mix selects copy 0.
-                residual = x.unsqueeze(1).expand(-1, self.hc_mult, -1).contiguous()
+                residual = hc_broadcast(x, self.hc_mult)
                 # gfx942 projects the expanded residual with the unfolded hc_attn_fn,
                 # which AITER takes; the equal hc copies only reorder the additions.
                 unfolded = on_gfx942()
@@ -975,8 +976,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # Image-span tokens are dead: they break n-grams (hash op
                 # takes True=dead) and their gate is zeroed (Engram.forward
                 # takes True=keep).
-                image_mask = image_sentinel_mask(input_ids)
-                engram_mask = ~image_mask
+                # The hash kernel tests the ids itself (dead_token), so only
+                # the keep mask is built here.
+                engram_mask = input_ids != IMAGE_SENTINEL_BASE_ID
                 if lookback_token_ids is None:
                     raise NotImplementedError(
                         "engram needs `lookback_token_ids` from the model runner"
@@ -985,9 +987,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     input_ids,
                     positions,
                     swa_metadata.query_start_loc,
-                    image_mask,
+                    None,
                     lookback_token_ids,
-                    image_sentinel_mask(lookback_token_ids),
+                    None,
+                    dead_token=IMAGE_SENTINEL_BASE_ID,
                 )
             else:
                 # DP-sharded lookups are collective, so a replica skipping the
